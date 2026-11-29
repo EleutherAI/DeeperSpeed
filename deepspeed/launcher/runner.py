@@ -24,8 +24,8 @@ from typing import Tuple, List, Dict
 from collections import defaultdict
 import shlex
 
-from .multinode_runner import PDSHRunner, OpenMPIRunner, MVAPICHRunner, SlurmRunner, MPICHRunner, JSRunner, IMPIRunner
-from .constants import PDSH_LAUNCHER, OPENMPI_LAUNCHER, MVAPICH_LAUNCHER, SLURM_LAUNCHER, MPICH_LAUNCHER, JSRUN_LAUNCHER, IMPI_LAUNCHER
+from .multinode_runner import PDSHRunner, OpenMPIRunner, MVAPICHRunner, SlurmRunner, MPICHRunner, JSRunner, IMPIRunner, TorchRunRunner
+from .constants import PDSH_LAUNCHER, OPENMPI_LAUNCHER, MVAPICH_LAUNCHER, SLURM_LAUNCHER, MPICH_LAUNCHER, JSRUN_LAUNCHER, IMPI_LAUNCHER, TORCHRUN_LAUNCHER
 from ..constants import TORCH_DISTRIBUTED_DEFAULT_PORT
 from ..nebula.constants import NEBULA_EXPORT_ENVS
 from ..utils import logger
@@ -109,10 +109,10 @@ def parse_args(args=None):
                         "[0:N) GPU ids on each node.")
 
     parser.add_argument("--master_port",
-                        default=TORCH_DISTRIBUTED_DEFAULT_PORT,
+                        default=argparse.SUPPRESS,
                         type=int,
                         help="(optional) Port used by PyTorch distributed for "
-                        "communication during training.")
+                        f"communication during training (default {TORCH_DISTRIBUTED_DEFAULT_PORT}).")
 
     parser.add_argument("--master_addr",
                         default="",
@@ -124,13 +124,13 @@ def parse_args(args=None):
                         default=-1,
                         type=int,
                         help="ID of each node in the range [0:N). "
-                        "Only required when --no_ssh is set.")
+                        "Used by --no_ssh and torchrun.")
 
     parser.add_argument("--launcher",
                         default=PDSH_LAUNCHER,
                         type=str,
                         help="(optional) choose launcher backend for multi-node "
-                        "training. Options currently include PDSH, OpenMPI, MVAPICH, SLURM, MPICH, IMPI.")
+                        "training. Options currently include PDSH, OpenMPI, MVAPICH, SLURM, MPICH, IMPI, JSRun, torchrun.")
 
     parser.add_argument("--launcher_args",
                         default="",
@@ -221,7 +221,12 @@ def parse_args(args=None):
 
     parser.add_argument("--ssh_port", type=int, default=None, help="SSH port to use for remote connections")
 
-    return parser.parse_args(args=args)
+    parsed = parser.parse_args(args=args)
+    if not hasattr(parsed, "master_port"):
+        parsed.master_port = TORCH_DISTRIBUTED_DEFAULT_PORT
+        if parsed.launcher.lower() == TORCHRUN_LAUNCHER and "MASTER_PORT" in os.environ:
+            parsed.master_port = int(os.environ["MASTER_PORT"])
+    return parsed
 
 
 def fetch_hostfile(hostfile_path):
@@ -430,13 +435,9 @@ def parse_num_nodes(str_num_nodes: str, elastic_training: bool):
     return min_nodes, max_nodes
 
 
-def main(args=None):
-    args = parse_args(args)
-
+def _get_active_resources(args, resource_pool):
     if args.elastic_training:
         assert args.master_addr != "", "Master Addr is required when elastic training is enabled"
-
-    resource_pool = fetch_hostfile(args.hostfile)
 
     # respect VISIBLE_DEVICES for a single node and no explicit resource filters
     visible_devices_env = get_accelerator().visible_devices_envs()[0]
@@ -470,7 +471,6 @@ def main(args=None):
         raise ValueError("Num nodes is >1 but no extra nodes available via hostfile")
 
     active_resources = parse_inclusion_exclusion(resource_pool, args.include, args.exclude)
-    env = os.environ.copy()
 
     # validate that passwordless-ssh is workly properly with this hostfile
     if multi_node_exec and not args.no_ssh_check and not args.no_ssh:
@@ -534,10 +534,32 @@ def main(args=None):
         assert (0 <= args.node_rank <
                 len(active_resources)), "Launching training without ssh, but --node_rank is not set correctly."
 
+    return active_resources
+
+
+def main(args=None):
+    args = parse_args(args)
+    use_torchrun = args.launcher.lower() == TORCHRUN_LAUNCHER
+    if use_torchrun:
+        # The caller starts one agent per node. SSH discovery and rewriting
+        # visible devices would interfere with scheduler-assigned resources.
+        resource_pool = {}
+        if os.path.isfile(args.hostfile):
+            resource_pool = fetch_hostfile(args.hostfile)
+        elif args.hostfile != DLTS_HOSTFILE:
+            raise FileNotFoundError(f"torchrun hostfile does not exist: {args.hostfile}")
+        active_resources = parse_inclusion_exclusion(resource_pool, "", "")
+    else:
+        resource_pool = fetch_hostfile(args.hostfile)
+        active_resources = _get_active_resources(args, resource_pool)
+        if active_resources is None:  # autotuning completed
+            return
+    env = os.environ.copy()
+
     # encode world info as base64 to make it easier to pass via command line
     world_info_base64 = encode_world_info(active_resources)
 
-    multi_node_exec = (args.force_multi or len(active_resources) > 1) and not args.no_ssh
+    multi_node_exec = use_torchrun or ((args.force_multi or len(active_resources) > 1) and not args.no_ssh)
 
     if not multi_node_exec:
         deepspeed_launch = [
@@ -569,6 +591,8 @@ def main(args=None):
         args.launcher = args.launcher.lower()
         if args.launcher == PDSH_LAUNCHER:
             runner = PDSHRunner(args, world_info_base64)
+        elif use_torchrun:
+            runner = TorchRunRunner(args, world_info_base64)
         elif args.launcher == OPENMPI_LAUNCHER:
             runner = OpenMPIRunner(args, world_info_base64, resource_pool)
         elif args.launcher == JSRUN_LAUNCHER:
@@ -642,6 +666,8 @@ def main(args=None):
     # In case of failure must propagate the error-condition back to the caller (usually shell). The
     # actual error and traceback should have been printed in the subprocess, so in order to avoid
     # unnecessary noise we just quietly exit here with the same code as the subprocess
+    if use_torchrun and result.returncode < 0:
+        sys.exit(128 - result.returncode)
     if result.returncode > 0:
         sys.exit(result.returncode)
 

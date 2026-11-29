@@ -258,6 +258,44 @@ Each node must be launched with a unique `node_rank`, and all nodes must be prov
 and port of the leader node (rank 0). This mode causes the launcher to act similarly to the `torchrun`
 launcher, as described in the [PyTorch documentation](https://pytorch.org/docs/stable/elastic/run.html).
 
+### Launching with torchrun
+
+Use `--launcher torchrun` to start one PyTorch agent on the current node.
+The agent starts one worker per visible accelerator by default. Use
+`--num_gpus` to specify the local worker count. Workers receive `RANK`,
+`LOCAL_RANK`, and `WORLD_SIZE` in their environment.
+
+```bash
+deepspeed --launcher torchrun --num_gpus 2 train.py
+```
+
+For a multi-node job, run the command once on each participating node with
+the same node count, workers per node, and address and port for node 0.
+Assign each node a unique rank starting at zero. For two four-GPU nodes:
+
+```bash
+# On node 0
+deepspeed --launcher torchrun --num_nodes 2 --num_gpus 4 --node_rank 0 --master_addr node0 train.py
+# On node 1
+deepspeed --launcher torchrun --num_nodes 2 --num_gpus 4 --node_rank 1 --master_addr node0 train.py
+```
+
+Inside a Slurm allocation, start one agent per node with `srun`. The launcher
+reads the step or allocation node count, the Slurm task or node ID, and
+`SLURM_GPUS_ON_NODE`. It can run without a hostfile or SSH access.
+
+```bash
+export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
+export MASTER_PORT=29500
+srun --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 deepspeed --launcher torchrun train.py
+```
+
+Explicit `--num_nodes`, `--num_gpus`, `--node_rank`, `--master_addr`, and
+`--master_port` take precedence over environment defaults. Outside Slurm,
+`NODE_RANK` can supply the node rank. To select particular GPUs, set the
+accelerator visibility environment on each node. Additional torchrun options
+go before the script, for example `--launcher_args="--max-restarts=2"`.
+
 ## Multi-Node Environment Variables
 
 When training across multiple nodes we have found it useful to support

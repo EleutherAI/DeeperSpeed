@@ -9,6 +9,7 @@ import sys
 import shutil
 import subprocess
 import warnings
+from importlib.util import find_spec
 from shlex import split
 from abc import ABC, abstractmethod
 from deepspeed.accelerator import get_accelerator
@@ -408,6 +409,75 @@ class IMPIRunner(MultiNodeRunner):
                                                                                               ] + self.user_arguments
         print(mpirun_cmd + export_cmd + per_host_cmd)
         return mpirun_cmd + export_cmd + per_host_cmd
+
+
+class TorchRunRunner(MultiNodeRunner):
+    """Launch one torchrun agent on this node, optionally inside an srun step."""
+
+    def backend_exists(self):
+        return find_spec('torch.distributed.run') is not None
+
+    def validate_args(self):
+        if self.args.include or self.args.exclude:
+            raise ValueError("torchrun uses the devices visible on each node. Set device visibility or --num_gpus.")
+        if self.args.elastic_training or self.args.autotuning:
+            raise ValueError("torchrun supports fixed-size jobs. Pass torchrun options via --launcher_args.")
+        if self.args.module and self.args.no_python:
+            raise ValueError("--module and --no_python cannot be used together")
+        if self.args.save_pid or self.args.bind_cores_to_rank or self.args.bind_core_list is not None:
+            raise ValueError("torchrun does not support the DeepSpeed PID file or core-binding options")
+
+    def add_export(self, key, var):
+        # torchrun inherits a process environment directly, without a shell.
+        self.exports[key.strip()] = var.rstrip('\r\n')
+
+    def get_cmd(self, environment, active_resources):
+        environment.update(self.exports)
+        args = self.args
+        nnodes = args.num_nodes
+        if nnodes == -1:
+            nnodes = int(environment.get('SLURM_STEP_NUM_NODES') or environment.get('SLURM_JOB_NUM_NODES')
+                         or environment.get('SLURM_NNODES') or len(active_resources) or 1)
+        if nnodes < 1:
+            raise ValueError("torchrun requires a positive node count")
+        if 'SLURM_STEP_NUM_TASKS' in environment and int(environment['SLURM_STEP_NUM_TASKS']) != nnodes:
+            raise ValueError("torchrun requires one Slurm task per node. Use srun --ntasks-per-node=1.")
+
+        node_rank = args.node_rank
+        if node_rank == -1:
+            node_rank = int(environment.get('SLURM_PROCID') or environment.get('SLURM_NODEID')
+                            or environment.get('NODE_RANK') or environment.get('RANK') or (0 if nnodes == 1 else -1))
+        if not 0 <= node_rank < nnodes:
+            raise ValueError(f"torchrun needs a unique --node_rank or NODE_RANK in [0, {nnodes}) on each node")
+
+        nproc = args.num_gpus
+        if nproc == -1:
+            if 'SLURM_GPUS_ON_NODE' in environment:
+                nproc = int(environment['SLURM_GPUS_ON_NODE'])
+            elif active_resources:
+                slot_counts = {len(slots) for slots in list(active_resources.values())[:nnodes]}
+                if len(slot_counts) != 1:
+                    raise ValueError("torchrun requires the same number of workers per node")
+                nproc = slot_counts.pop()
+            else:
+                nproc = get_accelerator().device_count()
+        if nproc < 1:
+            raise ValueError("torchrun needs at least one worker per node. Set --num_gpus to the local worker count.")
+
+        master_addr = args.master_addr or environment.get('MASTER_ADDR') or next(iter(active_resources), None)
+        if not master_addr and nnodes > 1:
+            raise ValueError("Set --master_addr or MASTER_ADDR to the address of node 0 for multi-node torchrun")
+        cmd = [
+            sys.executable, '-m', 'torch.distributed.run', f'--nnodes={nnodes}', f'--nproc-per-node={nproc}',
+            f'--node-rank={node_rank}', f'--master-addr={master_addr or "127.0.0.1"}', f'--master-port={args.master_port}'
+        ]
+        if args.module:
+            cmd.append('--module')
+        if args.no_python:
+            cmd.append('--no-python')
+        if args.enable_each_rank_log != "None":
+            cmd.extend([f'--log-dir={args.enable_each_rank_log}', '--redirects=3'])
+        return cmd + split(args.launcher_args) + [self.user_script] + self.user_arguments
 
 
 class SlurmRunner(MultiNodeRunner):
